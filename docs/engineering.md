@@ -35,13 +35,28 @@ Flutter 应用位于 `launcher/`，纯 Dart 核心与 SDK 位于 `packages/`，�
 ./scripts/check-flutter.sh test
 ```
 
-先从仓库根目录运行 `~/flutter/bin/flutter pub get --enforce-lockfile`。检查脚本默认使用本机 `~/flutter/bin/flutter` 与同一 SDK 的 `~/flutter/bin/dart`，在其他 SDK 环境可用 `FLUTTER_BIN` 与 `DART_BIN` 指定命令，其中 Dart 使用 Flutter 的 `bin/dart` 入口以保留 SDK 上下文；两者的 Dart 版本应一致。`format` 使用 `--output=none`，只检查源码，不改写文件。
+先从仓库根目录运行所选 Flutter SDK 的 `flutter pub get --enforce-lockfile`。检查脚本分别优先读取 `FLUTTER_BIN` 和 `DART_BIN`，其次在 `PATH` 中查找 `flutter` 和 `dart`，找不到时回退到 `~/flutter/bin/`。指定 SDK 时，将两者设为同一 SDK 的 `bin/flutter` 和 `bin/dart` 的绝对路径，以便保留 Dart 的 Flutter SDK 上下文。`format` 使用 `--output=none`，只检查源码，不改写文件。
 
 根 workspace 包含 Flutter 成员，因此 Dart 测试使用 Flutter 自带的 Dart 入口，以传递 SDK 上下文。检查涵盖 SDK、核心、受控示例和 Flutter 应用；`test` 分别运行核心/SDK 的真实 socket 测试与 Flutter widget 测试。依赖与通用测试按所选本机或容器流程运行；Mac 构建、菜单栏、登录项和原生桥接另做 Mac 联调。
 
 在 macOS 上，`test` 还运行 `scripts/test-macos-window.sh`，编译生产窗口与委托，经菜单栏目标动作验证打开管理窗口时显示 Dock 入口、关闭后恢复菜单栏激活策略、应用继续运行，并可再次打开窗口。其他平台跳过这项 AppKit 检查；可单独运行该脚本进行窗口缺陷的定点验证。
 
 **不要在 packages/ 或 example/ 下直接调 `flutter test`**：它用 frontend_server 编译路径，`dart:isolate` 的部分 API（如 `Isolate.resolvePackageUriSync`）在其中不受支持，测试会在加载期失败或挂起。所有测试统一经 `./scripts/check-flutter.sh test`（核心/SDK 走 dart test，launcher 走 flutter test）。
+
+### 本机 macOS 构建
+
+使用同一 Flutter SDK 在仓库根目录解析依赖，再从 `launcher/` 运行 `flutter build macos --release --no-pub`。如果外层沙箱拒绝 SwiftPM 为清单启用子沙箱，可用 Home Repo 的公共脚本包裹原构建命令。把示例中的脚本路径替换为本机路径。
+
+```sh
+flutter_bin="${FLUTTER_BIN:-$HOME/flutter/bin/flutter}"
+"$flutter_bin" pub get --enforce-lockfile
+(
+  cd launcher &&
+    bash /path/to/HomeRepo/scripts/with-flutter-xcode.sh "$flutter_bin" build macos --release --no-pub
+)
+```
+
+公共脚本通过构建进程的 `PATH` 提供 `xcrun` 兼容入口。`scripts/check-flutter.sh` 同样继承调用方的 `PATH`，并将选中的 `FLUTTER_BIN` 传给 macOS 窗口测试；单独运行窗口测试时可用 `FLUTTER_ROOT` 直接指定 SDK 根目录。
 
 ## 测试与完成证据
 
