@@ -690,7 +690,7 @@ class _ServiceRowState extends State<ServiceRow> {
     setState(() {
       _pending = false;
       _note = switch (outcome) {
-        OperationAcknowledged() => '应用已应答，正在刷新状态…',
+        OperationAcknowledged() => null,
         OperationUnsupported() => '应用不支持该操作',
         OperationFailed(:final reason) => '应用报告失败：$reason',
         OperationBusy() => '该服务正忙（busy）',

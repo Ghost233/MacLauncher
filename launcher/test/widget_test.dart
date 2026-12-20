@@ -145,7 +145,7 @@ void main() {
                 state: appState,
                 instanceId: 'run-1',
                 ready: appState == ServiceState.running,
-                observedAt: DateTime.utc(2026, 10, 5, 12),
+                observedAt: DateTime.now().toUtc(),
               ),
             ),
           });
@@ -159,6 +159,8 @@ void main() {
           expect(find.textContaining('状态：running'), findsOneWidget);
           expect(find.textContaining('实例：run-1'), findsOneWidget);
           expect(find.textContaining('已就绪'), findsOneWidget);
+          expect(find.textContaining('当前状态未知'), findsNothing);
+          expect(find.textContaining('正在刷新状态'), findsNothing);
         } finally {
           await sdk?.dispose();
           await harness.dispose();
