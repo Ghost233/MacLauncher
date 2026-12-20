@@ -466,11 +466,17 @@ void main() {
         await tester.pumpWidget(harness.app());
         await settle(tester);
 
+        // 历史默认折叠并显示数量；展开后才构建原记录。
+        expect(find.text('已移除声明记录（1 条）'), findsOneWidget);
+        expect(find.textContaining('声明已移除'), findsNothing);
+        await tester.tap(find.text('展开'));
+        await tester.pumpAndSettle();
         expect(find.textContaining('声明已移除'), findsOneWidget);
         await tester.tap(find.text('清除'));
         await settle(tester);
 
         expect(find.textContaining('声明已移除'), findsNothing);
+        expect(find.textContaining('已移除声明记录'), findsNothing);
         expect(harness.refresher.retainedServices('project-a'), isEmpty);
         // 持久化：重新加载后记录不复活。
         final reloaded = await ConfigRefresher.load(

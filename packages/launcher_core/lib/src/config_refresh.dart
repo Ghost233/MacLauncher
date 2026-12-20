@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -64,6 +65,11 @@ class RefreshNotBound extends RefreshResult {
 /// visible so users can tell "declaration removed" apart from "run
 /// terminated"; while the app still offers the capability, status/logs stay
 /// queryable through the operations layer.
+///
+/// Records are immutable instances: a snapshot of instances obtained from
+/// [ConfigRefresher.retainedServices] identifies exactly those records, so a
+/// later removal of the same service id produces a new record that a scoped
+/// clear leaves intact.
 class RetainedService {
   const RetainedService({
     required this.id,
@@ -123,6 +129,11 @@ class ConfigRefresher {
 
   /// projectId → retained read-only records of removed services.
   final Map<String, List<RetainedService>> _retained;
+
+  /// Serializes state mutations and their disk writes. A refresh and a
+  /// history clear must not interleave their read-modify-write cycles, and
+  /// duplicate clear submissions must observe each other's committed state.
+  Future<void> _mutationQueue = Future.value();
 
   /// Damage found while loading, or null when the file was fully healthy.
   final StorageCorruptionReport? corruptionReport;
@@ -224,7 +235,10 @@ class ConfigRefresher {
   ///
   /// Runtime bindings own no manifest and are skipped here; their service
   /// set is maintained from each handshake via [applyRuntimeHello].
-  Future<RefreshResult> refresh(String projectId) async {
+  Future<RefreshResult> refresh(String projectId) =>
+      _serialize(() => _refresh(projectId));
+
+  Future<RefreshResult> _refresh(String projectId) async {
     final binding = _store.byProjectId(projectId);
     if (binding == null) return const RefreshNotBound();
     if (binding.origin == BindingOrigin.runtime) {
@@ -237,8 +251,19 @@ class ConfigRefresher {
       manifest = await ProjectManifest.read(binding.manifestPath!);
     } on ManifestException catch (e) {
       final result = RefreshInvalid(e.reason, e.detail);
+      final hadPrevious = _invalid.containsKey(projectId);
+      final previous = _invalid[projectId];
       _invalid[projectId] = result;
-      await _saveState();
+      try {
+        await _saveState();
+      } catch (_) {
+        if (hadPrevious) {
+          _invalid[projectId] = previous!;
+        } else {
+          _invalid.remove(projectId);
+        }
+        rethrow;
+      }
       return result;
     }
 
@@ -263,6 +288,14 @@ class ConfigRefresher {
   /// that comes back stops being a leftover. Config bindings are skipped —
   /// their manifest, not the handshake, decides their service set.
   Future<RefreshResult> applyRuntimeHello(
+    String projectId,
+    List<ManifestService> services, {
+    String? projectName,
+  }) => _serialize(
+    () => _applyRuntimeHello(projectId, services, projectName: projectName),
+  );
+
+  Future<RefreshResult> _applyRuntimeHello(
     String projectId,
     List<ManifestService> services, {
     String? projectName,
@@ -304,8 +337,46 @@ class ConfigRefresher {
     if (added.isEmpty && removed.isEmpty && !nameChanged) {
       // A previously invalid configuration that now matches the binding is
       // valid again: clear the reason, nothing else changes.
-      if (_invalid.remove(projectId) != null) await _saveState();
+      if (_invalid.containsKey(projectId)) {
+        final previousInvalid = _invalid[projectId]!;
+        _invalid.remove(projectId);
+        try {
+          await _saveState();
+        } catch (_) {
+          _invalid[projectId] = previousInvalid;
+          rethrow;
+        }
+      }
       return const RefreshUnchanged();
+    }
+
+    final previousRetained = _retained[projectId];
+    final hadInvalid = _invalid.containsKey(projectId);
+    final previousInvalid = _invalid[projectId];
+    var nextRetained = previousRetained == null
+        ? <RetainedService>[]
+        : List<RetainedService>.of(previousRetained);
+    var retainedChanged = false;
+    if (removed.isNotEmpty) {
+      for (final service in removed) {
+        if (!nextRetained.any((r) => r.id == service.id)) {
+          nextRetained.add(
+            RetainedService(
+              id: service.id,
+              name: service.name,
+              removedAt: DateTime.now().toUtc(),
+            ),
+          );
+          retainedChanged = true;
+        }
+      }
+    }
+    if (added.isNotEmpty && nextRetained.isNotEmpty) {
+      // A service that comes back is a live declaration again, not a
+      // read-only leftover.
+      final before = nextRetained.length;
+      nextRetained.removeWhere((r) => added.any((a) => a.id == r.id));
+      retainedChanged = retainedChanged || nextRetained.length != before;
     }
 
     await _store.replace(
@@ -321,35 +392,35 @@ class ConfigRefresher {
       ),
     );
 
-    var retainedChanged = false;
-    if (removed.isNotEmpty) {
-      final retained = _retained.putIfAbsent(projectId, () => []);
-      for (final service in removed) {
-        if (!retained.any((r) => r.id == service.id)) {
-          retained.add(
-            RetainedService(
-              id: service.id,
-              name: service.name,
-              removedAt: DateTime.now().toUtc(),
-            ),
-          );
-          retainedChanged = true;
-        }
+    if (retainedChanged) {
+      if (nextRetained.isEmpty) {
+        _retained.remove(projectId);
+      } else {
+        _retained[projectId] = nextRetained;
       }
+    }
+    if (hadInvalid) _invalid.remove(projectId);
+    if (hadInvalid || retainedChanged) {
+      try {
+        await _saveState();
+      } catch (_) {
+        // Keep memory and disk aligned for retry: restore the refresh state
+        // and best-effort restore the binding record already replaced above.
+        if (previousRetained == null) {
+          _retained.remove(projectId);
+        } else {
+          _retained[projectId] = previousRetained;
+        }
+        if (hadInvalid) _invalid[projectId] = previousInvalid!;
+        try {
+          await _store.replace(binding);
+        } catch (_) {}
+        rethrow;
+      }
+    }
+    if (removed.isNotEmpty) {
       await _prunePreferences?.call(projectId, {for (final s in removed) s.id});
     }
-    if (added.isNotEmpty) {
-      // A service that comes back is a live declaration again, not a
-      // read-only leftover.
-      final retained = _retained[projectId];
-      if (retained != null) {
-        final before = retained.length;
-        retained.removeWhere((r) => added.any((a) => a.id == r.id));
-        retainedChanged = retainedChanged || retained.length != before;
-      }
-    }
-    final hadInvalid = _invalid.remove(projectId) != null;
-    if (hadInvalid || retainedChanged) await _saveState();
 
     return RefreshApplied(
       added: added,
@@ -370,48 +441,132 @@ class ConfigRefresher {
   /// Unbind path: drops all refresh state (invalid/retained) for the
   /// project and persists the removal. No-op (no write) when the project
   /// has no recorded state.
-  Future<void> purge(String projectId) async {
-    final hadInvalid = _invalid.remove(projectId) != null;
-    final hadRetained = _retained.remove(projectId) != null;
-    if (hadInvalid || hadRetained) await _saveState();
+  Future<void> purge(String projectId) => _serialize(() => _purge(projectId));
+
+  Future<void> _purge(String projectId) async {
+    final hadInvalid = _invalid.containsKey(projectId);
+    final previousInvalid = _invalid[projectId];
+    final hadRetained = _retained.containsKey(projectId);
+    final previousRetained = _retained[projectId];
+    if (!hadInvalid && !hadRetained) return;
+    if (hadInvalid) _invalid.remove(projectId);
+    if (hadRetained) _retained.remove(projectId);
+    try {
+      await _saveState();
+    } catch (_) {
+      if (hadInvalid) _invalid[projectId] = previousInvalid!;
+      if (hadRetained) _retained[projectId] = previousRetained!;
+      rethrow;
+    }
   }
 
   /// Drops a single retained record (manual per-row 清除入口), keeping the
   /// rest. No-op when the project or the record does not exist.
-  Future<void> removeRetained(String projectId, String serviceId) async {
+  Future<void> removeRetained(String projectId, String serviceId) =>
+      _serialize(() async {
+        await _removeRetainedWhere(projectId, (r) => r.id == serviceId);
+      });
+
+  /// Batch history clear for one project.
+  ///
+  /// Only this project's removed-declaration records are considered; current
+  /// declared services, bindings, login-start preferences and other projects
+  /// are never touched, and no service/operations instruction is sent.
+  ///
+  /// When [snapshot] is supplied, only those exact record instances (as
+  /// returned by [retainedServices]) are removed. Records that arrive later
+  /// — including a newly removed declaration with the same service id — stay
+  /// intact. With a null snapshot the project's current records are cleared.
+  ///
+  /// Returns the number of records removed. When nothing matches (unknown
+  /// project, already cleared, duplicate submission) this is an idempotent
+  /// no-op without writing the state file. On persistence failure the
+  /// in-memory records are restored and the existing state file is kept, so
+  /// the caller can retry.
+  Future<int> clearRetained(
+    String projectId, {
+    Iterable<RetainedService>? snapshot,
+  }) => _serialize(() async {
+    if (snapshot == null) {
+      return _removeRetainedWhere(projectId, (_) => true);
+    }
+    final scoped = Set<RetainedService>.identity()..addAll(snapshot);
+    if (scoped.isEmpty) return 0;
+    return _removeRetainedWhere(projectId, scoped.contains);
+  });
+
+  Future<int> _removeRetainedWhere(
+    String projectId,
+    bool Function(RetainedService record) shouldRemove,
+  ) async {
     final retained = _retained[projectId];
-    if (retained == null) return;
-    final before = retained.length;
-    retained.removeWhere((r) => r.id == serviceId);
-    if (retained.length == before) return;
-    if (retained.isEmpty) _retained.remove(projectId);
-    await _saveState();
+    if (retained == null || retained.isEmpty) return 0;
+    final remaining = <RetainedService>[];
+    var removedCount = 0;
+    for (final record in retained) {
+      if (shouldRemove(record)) {
+        removedCount++;
+      } else {
+        remaining.add(record);
+      }
+    }
+    if (removedCount == 0) return 0;
+    // Stage the next map and write it before publishing to memory, so an
+    // in-flight or failed save never transiently hides records from the UI.
+    final nextRetained = Map<String, List<RetainedService>>.of(_retained);
+    if (remaining.isEmpty) {
+      nextRetained.remove(projectId);
+    } else {
+      nextRetained[projectId] = remaining;
+    }
+    await _saveState(retainedOverride: nextRetained);
+    if (remaining.isEmpty) {
+      _retained.remove(projectId);
+    } else {
+      _retained[projectId] = remaining;
+    }
+    return removedCount;
   }
 
-  Future<void> _saveState() async {
+  Future<T> _serialize<T>(Future<T> Function() action) async {
+    final previous = _mutationQueue;
+    final gate = Completer<void>();
+    _mutationQueue = gate.future;
+    await previous;
+    try {
+      return await action();
+    } finally {
+      gate.complete();
+    }
+  }
+
+  Future<void> _saveState({
+    Map<String, List<RetainedService>>? retainedOverride,
+  }) async {
+    final retained = retainedOverride ?? _retained;
+    final contents = const JsonEncoder.withIndent('  ').convert({
+      'invalid': {
+        for (final entry in _invalid.entries)
+          entry.key: {
+            'reason': entry.value.reason.name,
+            'detail': entry.value.detail,
+          },
+      },
+      'retained': {
+        for (final entry in retained.entries)
+          if (entry.value.isNotEmpty)
+            entry.key: [for (final s in entry.value) s.toJson()],
+      },
+    });
     await _stateFile.parent.create(recursive: true);
     final tmp = File('${_stateFile.path}.tmp');
-    await tmp.writeAsString(
-      const JsonEncoder.withIndent('  ').convert({
-        'invalid': {
-          for (final entry in _invalid.entries)
-            entry.key: {
-              'reason': entry.value.reason.name,
-              'detail': entry.value.detail,
-            },
-        },
-        'retained': {
-          for (final entry in _retained.entries)
-            if (entry.value.isNotEmpty)
-              entry.key: [for (final s in entry.value) s.toJson()],
-        },
-      }),
-      flush: true,
-    );
-    await tmp.rename(_stateFile.path);
-    final result = await Process.run('chmod', ['600', _stateFile.path]);
+    await tmp.writeAsString(contents, flush: true);
+    // Set permissions before replacing the live file so a chmod failure
+    // cannot leave the new state on disk under a reported write failure.
+    final result = await Process.run('chmod', ['600', tmp.path]);
     if (result.exitCode != 0) {
-      throw StateError('chmod 600 ${_stateFile.path} failed: ${result.stderr}');
+      throw StateError('chmod 600 ${tmp.path} failed: ${result.stderr}');
     }
+    await tmp.rename(_stateFile.path);
   }
 }

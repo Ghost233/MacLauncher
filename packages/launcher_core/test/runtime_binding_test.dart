@@ -297,6 +297,87 @@ void main() {
       },
     );
 
+    test(
+      'scoped batch clear races with a later hello without losing new history',
+      () async {
+        final (store, refresher, pruned) = await setup();
+        await refresher.applyRuntimeHello('rt-1', const [
+          ManifestService(id: 'b', name: '乙'),
+        ]);
+        expect(refresher.retainedServices('rt-1').map((r) => r.id), ['a']);
+        final snapshot = refresher.retainedServices('rt-1');
+
+        // Duplicate submit plus a handshake that removes another service all
+        // enter the mutation queue together. The snapshot excludes b.
+        final first = refresher.clearRetained('rt-1', snapshot: snapshot);
+        final duplicate = refresher.clearRetained('rt-1', snapshot: snapshot);
+        final hello = refresher.applyRuntimeHello('rt-1', const []);
+        expect(await first, 1);
+        expect(await duplicate, 0);
+        expect(await hello, isA<RefreshApplied>());
+
+        expect(refresher.retainedServices('rt-1').map((r) => r.id), ['b']);
+        final binding = store.byProjectId('rt-1')!;
+        expect(binding.origin, BindingOrigin.runtime);
+        expect(binding.services, isEmpty);
+        expect(pruned, [
+          {'a'},
+          {'b'},
+        ]);
+
+        final reloadedStore = await BindingStore.load(
+          '${temp.path}/bindings.json',
+        );
+        expect(reloadedStore.byProjectId('rt-1'), isNotNull);
+        final reloaded = await ConfigRefresher.load(
+          reloadedStore,
+          '${temp.path}/refresh-state.json',
+        );
+        expect(reloaded.retainedServices('rt-1').map((r) => r.id), ['b']);
+      },
+    );
+
+    test(
+      'hello persistence failure rolls back binding and history for retry',
+      () async {
+        final (store, refresher, pruned) = await setup();
+        final statePath = '${temp.path}/refresh-state.json';
+        final blocker = Directory('$statePath.tmp')..createSync();
+
+        await expectLater(
+          refresher.applyRuntimeHello('rt-1', const [
+            ManifestService(id: 'b', name: '乙'),
+          ]),
+          throwsA(isA<FileSystemException>()),
+        );
+        expect(store.byProjectId('rt-1')!.services.map((s) => s.id), [
+          'a',
+          'b',
+        ]);
+        expect(refresher.retainedServices('rt-1'), isEmpty);
+        expect(pruned, isEmpty);
+        final diskStore = await BindingStore.load('${temp.path}/bindings.json');
+        expect(diskStore.byProjectId('rt-1')!.services.map((s) => s.id), [
+          'a',
+          'b',
+        ]);
+
+        blocker.deleteSync(recursive: true);
+        expect(
+          await refresher.applyRuntimeHello('rt-1', const [
+            ManifestService(id: 'b', name: '乙'),
+          ]),
+          isA<RefreshApplied>(),
+        );
+        expect(refresher.retainedServices('rt-1').map((r) => r.id), ['a']);
+        final retry = await ConfigRefresher.load(
+          await BindingStore.load('${temp.path}/bindings.json'),
+          statePath,
+        );
+        expect(retry.retainedServices('rt-1').map((r) => r.id), ['a']);
+      },
+    );
+
     test('identical hello is a no-op', () async {
       final (store, refresher, pruned) = await setup();
       final result = await refresher.applyRuntimeHello('rt-1', const [

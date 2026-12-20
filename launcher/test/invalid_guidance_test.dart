@@ -147,6 +147,11 @@ void main() {
         await tester.pumpAndSettle();
 
         // Guidance actions leave the retained read-only record untouched.
+        expect(find.text('已移除声明记录（1 条）'), findsOneWidget);
+        await tester.tap(
+          find.byKey(const ValueKey('toggle-retained-history-project-a')),
+        );
+        await tester.pumpAndSettle();
         expect(find.textContaining('保留只读记录'), findsOneWidget);
         expect(buttonOf(tester, '解除绑定…').onPressed, isNotNull);
 
@@ -203,6 +208,12 @@ void main() {
         await tester.pumpAndSettle();
         await settle(tester);
         expect(harness.refresher.retainedServices('project-a'), hasLength(1));
+        expect(find.text('已移除声明记录（1 条）'), findsOneWidget);
+        await tester.tap(
+          find.byKey(const ValueKey('toggle-retained-history-project-a')),
+        );
+        await tester.pumpAndSettle();
+        expect(find.textContaining('保留只读记录'), findsOneWidget);
 
         // 「重新选择配置…」走到文件选择器后取消：也不动 retained。
         await tester.tap(find.text('重新选择配置…'));

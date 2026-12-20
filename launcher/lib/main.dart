@@ -313,6 +313,7 @@ class _ManagementPageState extends State<ManagementPage> {
   StreamSubscription<HandoffState>? _handoffSub;
   StreamSubscription<List<PendingProject>>? _pendingSub;
   final Map<String, EntryHandoffStatus> _handoffStatus = {};
+  final Set<String> _clearingRetainedHistory = {};
   String _loginItemStatus = 'unknown';
   bool _corruptionNoticeShown = false;
 
@@ -623,6 +624,63 @@ class _ManagementPageState extends State<ManagementPage> {
     setState(() {});
   }
 
+  /// 按项目批量清除已移除声明历史。确认对话框使用打开时的只读快照作为
+  /// 范围：确认期间运行时握手或刷新新增的记录不会包含在本次清除中。
+  /// 落盘失败时 ConfigRefresher 保留内存/磁盘记录，关闭提示后可直接重试。
+  Future<void> _clearRetainedHistory(
+    ProjectBinding binding,
+    List<RetainedService> snapshot,
+  ) async {
+    if (snapshot.isEmpty) return;
+    final count = snapshot.length;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        scrollable: true,
+        title: const Text('清除项目历史记录'),
+        content: Text(
+          '仅清除「${binding.name}」的 $count 条已移除声明记录，'
+          '不涉及其他项目。\n'
+          '不会发送任何 SDK 或容器指令；当前服务、绑定与登录启动偏好不受影响。\n'
+          '确认期间新增的记录会保留。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: AppTheme.danger,
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('清除历史'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || confirmed != true) return;
+    if (!_clearingRetainedHistory.add(binding.projectId)) return;
+    setState(() {});
+    try {
+      final removed = await widget.refresher.clearRetained(
+        binding.projectId,
+        snapshot: snapshot,
+      );
+      if (!mounted) return;
+      setState(() {});
+      _toast(removed == 0 ? '没有需要清除的已移除声明记录。' : '已清除 $removed 条已移除声明记录。');
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {});
+      await _alert('清除历史记录失败', '已保留未清除的记录，可重试。\n$e');
+    } finally {
+      _clearingRetainedHistory.remove(binding.projectId);
+      if (mounted) setState(() {});
+    }
+  }
+
   /// 批准待批准项目（#45）：确认对话框核对身份与来源；无 entry 时注明
   /// 仅观察与回收（决策点1）。落库由 DiscoveryApproval 编排（entry 校验、
   /// 失败保留 pending），页面只给提示。
@@ -930,6 +988,11 @@ class _ManagementPageState extends State<ManagementPage> {
                           : () => _unbind(binding),
                       onClearRetained: (serviceId) =>
                           _clearRetained(binding.projectId, serviceId),
+                      onClearRetainedHistory: (snapshot) =>
+                          _clearRetainedHistory(binding, snapshot),
+                      clearingRetained: _clearingRetainedHistory.contains(
+                        binding.projectId,
+                      ),
                       onChanged: () => setState(() {}),
                     ),
                   ),

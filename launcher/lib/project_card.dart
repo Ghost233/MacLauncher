@@ -22,6 +22,8 @@ class ProjectCard extends StatelessWidget {
     required this.onReselectConfig,
     required this.onChanged,
     this.onClearRetained,
+    this.onClearRetainedHistory,
+    this.clearingRetained = false,
     this.onUnbind,
     this.registry,
     this.operations,
@@ -49,6 +51,13 @@ class ProjectCard extends StatelessWidget {
   /// retained 只读记录的逐条清除入口；持久化编排（含失败提示）在页面层，
   /// 卡片只上抛意图（E05 界面边界）。
   final void Function(String serviceId)? onClearRetained;
+
+  /// 按项目批量清除已移除声明历史的意图。确认前捕获的只读快照作为范围，
+  /// 确认期间新产生的记录不会被静默删除；对话框与持久化在页面层。
+  final void Function(List<RetainedService> snapshot)? onClearRetainedHistory;
+
+  /// 页面层正在为本项目执行批量清除（禁用重复提交并反馈进度）。
+  final bool clearingRetained;
 
   /// 解除绑定入口；为 null（启动器未就绪）时不显示。失效态引导框中的
   /// 「解除绑定…」共用此回调（issue #43），此时入口置灰并注明原因。
@@ -329,44 +338,14 @@ class ProjectCard extends StatelessWidget {
                 preferences: preferences,
                 onChanged: onChanged,
               ),
-            for (final service in retained)
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: AppTheme.gapXs),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Icon(
-                      Icons.archive_outlined,
-                      size: 14,
-                      color: AppTheme.textTertiary,
-                    ),
-                    const SizedBox(width: AppTheme.gapSm),
-                    Expanded(
-                      child: Text(
-                        '服务 ${service.name}（${service.id}）：声明已移除，'
-                        '保留只读记录（移除于 ${service.removedAt.toLocal()}）；'
-                        '不代表运行已终止。',
-                        style: AppTheme.captionMuted(context),
-                      ),
-                    ),
-                    TextButton(
-                      onPressed: onClearRetained == null
-                          ? null
-                          : () => onClearRetained!(service.id),
-                      style: TextButton.styleFrom(
-                        foregroundColor: AppTheme.neutral,
-                        textStyle: TextTheme.of(context).labelLarge!.copyWith(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w400,
-                        ),
-                        minimumSize: const Size(0, 28),
-                        padding: const EdgeInsets.symmetric(horizontal: 8),
-                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                      ),
-                      child: const Text('清除'),
-                    ),
-                  ],
-                ),
+            if (retained.isNotEmpty)
+              _RetainedHistorySection(
+                key: ValueKey('retained-history-${binding.projectId}'),
+                projectId: binding.projectId,
+                records: retained,
+                onClearRetained: onClearRetained,
+                onClearRetainedHistory: onClearRetainedHistory,
+                clearing: clearingRetained,
               ),
             // App-level version status + 代下载: every value comes from the
             // application's versionStatus answer; the section hides its
@@ -380,6 +359,237 @@ class ProjectCard extends StatelessWidget {
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+/// Per-project removed-declaration history. Collapsed by default so a large
+/// archive never builds its rows; expanding reveals the original records and
+/// keeps both per-row clears and the scoped batch clear reachable.
+class _RetainedHistorySection extends StatefulWidget {
+  const _RetainedHistorySection({
+    super.key,
+    required this.projectId,
+    required this.records,
+    required this.onClearRetained,
+    required this.onClearRetainedHistory,
+    required this.clearing,
+  });
+
+  final String projectId;
+  final List<RetainedService> records;
+  final void Function(String serviceId)? onClearRetained;
+  final void Function(List<RetainedService> snapshot)? onClearRetainedHistory;
+  final bool clearing;
+
+  @override
+  State<_RetainedHistorySection> createState() =>
+      _RetainedHistorySectionState();
+}
+
+class _RetainedHistorySectionState extends State<_RetainedHistorySection> {
+  /// The lazy list shrink-wraps up to this height: small histories size to
+  /// their rows while a 426-record history scrolls and builds only visible
+  /// rows plus cache.
+  static const _maxListHeight = 320.0;
+
+  final ScrollController _scrollController = ScrollController();
+  var _expanded = false;
+
+  @override
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  Widget _row(RetainedService record) => _RetainedRow(
+    key: ValueKey('retained-row-${widget.projectId}-${record.id}'),
+    projectId: widget.projectId,
+    record: record,
+    // While a batch clear is in flight, per-row clears are disabled too so
+    // the confirmed snapshot cannot race with individual removals.
+    onClear: widget.clearing ? null : widget.onClearRetained,
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final records = widget.records;
+    final count = records.length;
+    return Container(
+      margin: const EdgeInsets.only(top: AppTheme.gapSm),
+      decoration: BoxDecoration(
+        color: AppTheme.surfaceSubtle,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: AppTheme.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(
+              AppTheme.gapMd,
+              AppTheme.gapSm,
+              AppTheme.gapSm,
+              AppTheme.gapSm,
+            ),
+            child: Row(
+              children: [
+                const Icon(
+                  Icons.archive_outlined,
+                  size: 14,
+                  color: AppTheme.textTertiary,
+                ),
+                const SizedBox(width: AppTheme.gapSm),
+                Expanded(
+                  child: Text(
+                    '已移除声明记录（$count 条）',
+                    style: AppTheme.body(context)
+                        .copyWith(fontWeight: FontWeight.w500),
+                  ),
+                ),
+                TextButton.icon(
+                  key: ValueKey('toggle-retained-history-${widget.projectId}'),
+                  onPressed: () => setState(() => _expanded = !_expanded),
+                  icon: Icon(
+                    _expanded
+                        ? Icons.expand_less_rounded
+                        : Icons.expand_more_rounded,
+                    size: 16,
+                  ),
+                  label: Text(_expanded ? '收起' : '展开'),
+                ),
+              ],
+            ),
+          ),
+          if (_expanded) ...[
+            const Divider(height: 1),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(
+                AppTheme.gapMd,
+                AppTheme.gapSm,
+                AppTheme.gapMd,
+                AppTheme.gapMd,
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: TextButton.icon(
+                      key: ValueKey(
+                        'clear-retained-history-${widget.projectId}',
+                      ),
+                      onPressed:
+                          widget.onClearRetainedHistory == null ||
+                              widget.clearing ||
+                              records.isEmpty
+                          ? null
+                          : () => widget.onClearRetainedHistory!(
+                              List<RetainedService>.unmodifiable(records),
+                            ),
+                      icon: widget.clearing
+                          ? const SizedBox(
+                              width: 12,
+                              height: 12,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: AppTheme.danger,
+                              ),
+                            )
+                          : const Icon(Icons.delete_sweep_outlined, size: 16),
+                      label: Text(widget.clearing ? '正在清除…' : '清除此项目历史…'),
+                      style: TextButton.styleFrom(
+                        foregroundColor: AppTheme.danger,
+                        disabledForegroundColor: AppTheme.textTertiary,
+                        textStyle: TextTheme.of(context).labelLarge!.copyWith(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: AppTheme.gapSm),
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(
+                      maxHeight: _maxListHeight,
+                    ),
+                    child: Scrollbar(
+                      controller: _scrollController,
+                      thumbVisibility: true,
+                      child: ListView.builder(
+                        key: ValueKey(
+                          'retained-history-list-${widget.projectId}',
+                        ),
+                        controller: _scrollController,
+                        primary: false,
+                        shrinkWrap: true,
+                        padding: EdgeInsets.zero,
+                        itemCount: records.length,
+                        itemBuilder: (context, index) => _row(records[index]),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _RetainedRow extends StatelessWidget {
+  const _RetainedRow({
+    super.key,
+    required this.projectId,
+    required this.record,
+    required this.onClear,
+  });
+
+  final String projectId;
+  final RetainedService record;
+  final void Function(String serviceId)? onClear;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: AppTheme.gapXs),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Padding(
+            padding: EdgeInsets.only(top: 2),
+            child: Icon(
+              Icons.archive_outlined,
+              size: 14,
+              color: AppTheme.textTertiary,
+            ),
+          ),
+          const SizedBox(width: AppTheme.gapSm),
+          Expanded(
+            child: Text(
+              '服务 ${record.name}（${record.id}）：声明已移除，'
+              '保留只读记录（移除于 ${record.removedAt.toLocal()}）；'
+              '不代表运行已终止。',
+              style: AppTheme.captionMuted(context),
+            ),
+          ),
+          TextButton(
+            key: ValueKey('clear-retained-$projectId-${record.id}'),
+            onPressed: onClear == null ? null : () => onClear!(record.id),
+            style: TextButton.styleFrom(
+              foregroundColor: AppTheme.neutral,
+              textStyle: TextTheme.of(context).labelLarge!
+                  .copyWith(fontSize: 12.5, fontWeight: FontWeight.w400),
+              minimumSize: const Size(0, 28),
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
+            child: const Text('清除'),
+          ),
+        ],
       ),
     );
   }

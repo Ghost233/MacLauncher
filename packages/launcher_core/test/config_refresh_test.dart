@@ -354,6 +354,242 @@ void main() {
     });
   });
 
+  group('clearRetained', () {
+    test('clears only this project history; keeps binding, live services and other projects', () async {
+      final pathA = writeManifest('a1', manifest());
+      await bind(pathA);
+      final pathB = writeManifest(
+        'b1',
+        manifest(id: 'proj-b', name: '项目 B'),
+        projectDir: 'proj-b',
+      );
+      await bind(pathB);
+      final refresher = await newRefresher();
+
+      writeManifest(
+        'a2',
+        manifest(
+          services: [
+            {'id': 'svc-2', 'name': '服务二'},
+          ],
+        ),
+      );
+      await refresher.refresh('proj-a');
+      writeManifest(
+        'b2',
+        manifest(
+          id: 'proj-b',
+          name: '项目 B',
+          services: [
+            {'id': 'svc-2', 'name': '服务二'},
+          ],
+        ),
+        projectDir: 'proj-b',
+      );
+      await refresher.refresh('proj-b');
+      expect(pruned.map((entry) => entry.$1), ['proj-a', 'proj-b']);
+      final pruneCallsBeforeClear = pruned.length;
+
+      final snapshot = refresher.retainedServices('proj-a');
+      expect(snapshot.single.id, 'svc-1');
+      final removed = await refresher.clearRetained(
+        'proj-a',
+        snapshot: snapshot,
+      );
+
+      expect(removed, 1);
+      expect(refresher.retainedServices('proj-a'), isEmpty);
+      // Other projects keep their history.
+      expect(refresher.retainedServices('proj-b').single.id, 'svc-1');
+      // Current declarations and the binding itself stay untouched.
+      final bindingA = store.byProjectId('proj-a')!;
+      expect(bindingA.services.map((s) => s.id), ['svc-2']);
+      expect(bindingA.manifestPath, isNotNull);
+      expect(store.byProjectId('proj-b')!.services.map((s) => s.id), ['svc-2']);
+      // Clearing history is metadata-only: no extra preference pruning.
+      expect(pruned.length, pruneCallsBeforeClear);
+
+      // Persisted readback: project-a cleared, project-b still present.
+      final again = await newRefresher();
+      expect(again.retainedServices('proj-a'), isEmpty);
+      expect(again.retainedServices('proj-b').single.id, 'svc-1');
+    });
+
+    test('snapshot scope keeps history arriving before confirmation and same-id re-removals', () async {
+      final path = writeManifest('v1', manifest());
+      await bind(path);
+      final refresher = await newRefresher();
+
+      // First removal seeds svc-1; snapshot is taken for the confirmation.
+      writeManifest(
+        'v2',
+        manifest(
+          services: [
+            {'id': 'svc-2', 'name': '服务二'},
+          ],
+        ),
+      );
+      await refresher.refresh('proj-a');
+      final firstSnapshot = refresher.retainedServices('proj-a');
+      expect(firstSnapshot.map((r) => r.id), ['svc-1']);
+
+      // While the confirmation is open, svc-2 disappears as well.
+      writeManifest('v3', manifest(services: const []));
+      await refresher.refresh('proj-a');
+      expect(refresher.retainedServices('proj-a').map((r) => r.id), [
+        'svc-1',
+        'svc-2',
+      ]);
+
+      expect(
+        await refresher.clearRetained('proj-a', snapshot: firstSnapshot),
+        1,
+      );
+      // The record that arrived during confirmation stays.
+      expect(refresher.retainedServices('proj-a').map((r) => r.id), ['svc-2']);
+
+      // Same service id returning and disappearing again is a new record:
+      // the stale snapshot must not delete the new removal.
+      final oldSvc2 = refresher.retainedServices('proj-a');
+      writeManifest(
+        'v4',
+        manifest(
+          services: [
+            {'id': 'svc-2', 'name': '服务二'},
+          ],
+        ),
+      );
+      await refresher.refresh('proj-a');
+      expect(refresher.retainedServices('proj-a'), isEmpty);
+      writeManifest('v5', manifest(services: const []));
+      await refresher.refresh('proj-a');
+      final newSvc2 = refresher.retainedServices('proj-a').single;
+      expect(newSvc2.id, 'svc-2');
+      expect(identical(oldSvc2.single, newSvc2), isFalse);
+
+      expect(await refresher.clearRetained('proj-a', snapshot: oldSvc2), 0);
+      expect(refresher.retainedServices('proj-a').single.id, 'svc-2');
+      final again = await newRefresher();
+      expect(again.retainedServices('proj-a').single.id, 'svc-2');
+    });
+
+    test('is idempotent and writes nothing when there is no history', () async {
+      final path = writeManifest('v1', manifest());
+      await bind(path);
+      final refresher = await newRefresher();
+
+      expect(await refresher.clearRetained('proj-a'), 0);
+      expect(await refresher.clearRetained('ghost'), 0);
+      expect(await refresher.clearRetained('proj-a', snapshot: const []), 0);
+      expect(File(statePath).existsSync(), isFalse);
+
+      writeManifest(
+        'v2',
+        manifest(
+          services: [
+            {'id': 'svc-2', 'name': '服务二'},
+          ],
+        ),
+      );
+      await refresher.refresh('proj-a');
+      final snapshot = refresher.retainedServices('proj-a');
+      expect(await refresher.clearRetained('proj-a', snapshot: snapshot), 1);
+      final clearedState = File(statePath).readAsStringSync();
+
+      // Replayed snapshot and project-wide clear are no-ops without a write.
+      expect(await refresher.clearRetained('proj-a', snapshot: snapshot), 0);
+      expect(await refresher.clearRetained('proj-a'), 0);
+      expect(await refresher.clearRetained('ghost'), 0);
+      expect(File(statePath).readAsStringSync(), clearedState);
+      expect(refresher.retainedServices('proj-a'), isEmpty);
+    });
+
+    test(
+      'persistence failure keeps memory and disk records for a retry',
+      () async {
+        final path = writeManifest('v1', manifest());
+        await bind(path);
+        final refresher = await newRefresher();
+        writeManifest(
+          'v2',
+          manifest(
+            services: [
+              {'id': 'svc-2', 'name': '服务二'},
+            ],
+          ),
+        );
+        await refresher.refresh('proj-a');
+        final snapshot = refresher.retainedServices('proj-a');
+        final before = File(statePath).readAsStringSync();
+
+        // A directory at the temporary path makes the write fail before the
+        // live state file is replaced.
+        final blocker = Directory('$statePath.tmp')..createSync();
+        await expectLater(
+          refresher.clearRetained('proj-a', snapshot: snapshot),
+          throwsA(isA<FileSystemException>()),
+        );
+        expect(refresher.retainedServices('proj-a').single.id, 'svc-1');
+        expect(File(statePath).readAsStringSync(), before);
+        final reloaded = await newRefresher();
+        expect(reloaded.retainedServices('proj-a').single.id, 'svc-1');
+
+        blocker.deleteSync(recursive: true);
+        expect(await refresher.clearRetained('proj-a', snapshot: snapshot), 1);
+        expect(refresher.retainedServices('proj-a'), isEmpty);
+        final afterRetry = await newRefresher();
+        expect(afterRetry.retainedServices('proj-a'), isEmpty);
+      },
+    );
+
+    test('single-row persistence failure also rolls back for retry', () async {
+      final path = writeManifest('v1', manifest());
+      await bind(path);
+      final refresher = await newRefresher();
+      writeManifest('v2', manifest(services: const []));
+      await refresher.refresh('proj-a');
+      final before = File(statePath).readAsStringSync();
+
+      final blocker = Directory('$statePath.tmp')..createSync();
+      await expectLater(
+        refresher.removeRetained('proj-a', 'svc-1'),
+        throwsA(isA<FileSystemException>()),
+      );
+      expect(refresher.retainedServices('proj-a').map((r) => r.id), [
+        'svc-1',
+        'svc-2',
+      ]);
+      expect(File(statePath).readAsStringSync(), before);
+
+      blocker.deleteSync(recursive: true);
+      await refresher.removeRetained('proj-a', 'svc-1');
+      expect(refresher.retainedServices('proj-a').single.id, 'svc-2');
+      final afterRetry = await newRefresher();
+      expect(afterRetry.retainedServices('proj-a').single.id, 'svc-2');
+    });
+
+    test(
+      'concurrent duplicate clears remove the snapshot exactly once',
+      () async {
+        final path = writeManifest('v1', manifest());
+        await bind(path);
+        final refresher = await newRefresher();
+        writeManifest('v2', manifest(services: const []));
+        await refresher.refresh('proj-a');
+        final snapshot = refresher.retainedServices('proj-a');
+        expect(snapshot, hasLength(2));
+
+        final first = refresher.clearRetained('proj-a', snapshot: snapshot);
+        final second = refresher.clearRetained('proj-a', snapshot: snapshot);
+        expect(await first, 2);
+        expect(await second, 0);
+        expect(refresher.retainedServices('proj-a'), isEmpty);
+        final again = await newRefresher();
+        expect(again.retainedServices('proj-a'), isEmpty);
+      },
+    );
+  });
+
   group('refreshAll', () {
     test('covers every binding and reports per project', () async {
       final pathA = writeManifest('a1', manifest(), projectDir: 'proj');
